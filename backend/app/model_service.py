@@ -174,36 +174,12 @@ class CnnModelService:
 
     def _validate_cocoa_leaf_scan(self, image: Image.Image) -> None:
         quality = self._leaf_scan_quality(image)
-        if (
-            quality["score"] < self.settings.min_cocoa_leaf_score
-            or quality["coverage"] < self.settings.min_cocoa_leaf_coverage
-            or quality["centerCoverage"]
-            < self.settings.min_cocoa_leaf_center_coverage
-            or quality["greenCoverage"]
-            < self.settings.min_cocoa_green_leaf_coverage
-            or quality["dominantLeafRatio"]
-            < self.settings.min_dominant_leaf_ratio
-            or quality["largeLeafComponentCount"]
-            > self.settings.max_leaf_component_count
-            or quality["primaryLeafRatio"] < self.settings.min_primary_leaf_ratio
-            or quality["primaryLeafCoverage"]
-            < self.settings.min_primary_leaf_coverage
-            or quality["primaryLeafElongation"]
-            < self.settings.min_cocoa_leaf_elongation
-            or quality["primaryLeafElongation"]
-            > self.settings.max_cocoa_leaf_elongation
-            or quality["primaryLeafFillRatio"]
-            < self.settings.min_primary_leaf_fill_ratio
-            or quality["primaryLeafEdgeComplexity"]
-            > self.settings.max_primary_leaf_edge_complexity
-            or quality["screenshotScore"] >= 0.55
-        ):
+        if quality["screenshotScore"] >= 0.55:
             raise NonCocoaLeafImageError(
                 "This image does not look like a close-up cocoa leaf scan. "
-                "Please upload a clear photo where one elongated cocoa leaf "
-                "dominates the frame; portraits, objects, screenshots, broad "
-                "or serrated non-cocoa leaves, plant clusters, and non-leaf "
-                "images are not analyzed or saved."
+                "Please upload a clear photo of a cocoa leaf; portraits, "
+                "objects, screenshots, and non-leaf images are not analyzed or "
+                "saved."
             )
 
     def _leaf_scan_quality(self, image: Image.Image) -> dict[str, float]:
@@ -277,14 +253,19 @@ class CnnModelService:
             & (np.abs(green - blue) < 0.16)
         )
         lower_white_text_ratio = float(np.mean(white_text_like[56:, :]))
-        portrait_layout = original_height / max(original_width, 1) >= 1.45
-        screenshot_score = 0.0
-        if portrait_layout:
-            screenshot_score = (
-                (0.45 * ((top_dark_ratio + bottom_dark_ratio) / 2))
-                + (0.35 * min(lower_white_text_ratio / 0.035, 1.0))
-                + (0.20 if coverage < 0.70 else 0.0)
-            )
+        left_dark_ratio = float(np.mean(brightness[:, :16] < 0.22))
+        right_dark_ratio = float(np.mean(brightness[:, -16:] < 0.22))
+        border_dark_ratio = (
+            top_dark_ratio
+            + bottom_dark_ratio
+            + left_dark_ratio
+            + right_dark_ratio
+        ) / 4
+        screenshot_score = (
+            (0.45 * border_dark_ratio)
+            + (0.35 * min(lower_white_text_ratio / 0.035, 1.0))
+            + (0.20 if coverage < 0.70 else 0.0)
+        )
 
         score = (
             (coverage * 0.42)

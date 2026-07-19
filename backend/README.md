@@ -89,7 +89,30 @@ Images supplied through `--invalid-source-dir` are copied into
 Then run:
 
 ```powershell
+python train_cnn.py --data-dir data/cocoa-leaf --dry-run
 python train_cnn.py --data-dir data/cocoa-leaf --epochs 25
+```
+
+By default, the trainer stops if dataset readiness warnings are present. Use
+`--allow-unready-training` only for experiments when you understand the model
+quality risk.
+
+The dry run prints train/validation/test split counts, capped class weights,
+and readiness warnings before any expensive training starts. Treat warnings
+about `not_cocoa_leaf`, tiny validation/test splits, or heavy imbalance as
+blocking for production use. The trainer applies class weights by default so a
+large disease class cannot completely drown out smaller classes, but class
+weights are only a mitigation. They do not replace collecting diverse real
+negative examples.
+
+Useful training knobs:
+
+```powershell
+# Fast experiment without using every disease image.
+python train_cnn.py --data-dir data/cocoa-leaf --max-images-per-class 1000 --epochs 5
+
+# Final-ish run once every class, especially not_cocoa_leaf, has enough data.
+python train_cnn.py --data-dir data/cocoa-leaf --image-size 224 --epochs 25
 ```
 
 When the dataset uses flat class folders, training creates a stratified
@@ -114,6 +137,19 @@ backend/models/cnn-cocoa-leaf-v1.labels.json
 backend/models/cnn-cocoa-leaf-v1.metrics.json
 backend/models/cnn-cocoa-leaf-v1.confusion-matrix.csv
 ```
+
+After training, you can render the report figures with:
+
+```powershell
+python generate_result_figures.py --metrics models/cnn-cocoa-leaf-v1.metrics.json --model models/cnn-cocoa-leaf-v1.keras --gradcam-image data/cocoa-leaf/healthy/<sample-image>.jpg
+```
+
+That command writes `training_accuracy.png`, `loss.png`, `confusion_matrix.png`, `roc_curve.png`, and a Grad-CAM overlay into the metrics folder. If you only want the plots from the exported report, omit `--model` and `--gradcam-image`.
+
+Do not promote a newly trained model until the metrics report and confusion
+matrix show acceptable per-class precision/recall, especially for
+`not_cocoa_leaf`. A high aggregate accuracy can still hide a model that fails
+on the rejection class.
 
 ## Run the API
 

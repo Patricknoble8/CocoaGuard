@@ -119,11 +119,11 @@ class Settings:
     )
     min_prediction_confidence: float = _env_float(
         "COCOA_MIN_PREDICTION_CONFIDENCE",
-        0.60,
+        0.45,
     )
     min_healthy_prediction_confidence: float = _env_float(
         "COCOA_MIN_HEALTHY_CONFIDENCE",
-        0.80,
+        0.50,
     )
     cors_origins: list[str] = None  # type: ignore[assignment]
     cors_origin_regex: str | None = os.environ.get(

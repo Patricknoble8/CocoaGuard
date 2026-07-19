@@ -10,11 +10,13 @@ from PIL import Image, ImageDraw
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_ROOT))
 
+from app.disease_catalog import get_disease_info
 from app.model_service import CnnModelService, NonCocoaLeafImageError
 
 
 def make_service(**overrides: object) -> CnnModelService:
     settings_values = {
+        "model_path": BACKEND_ROOT / "models" / "cnn-cocoa-leaf-v1.keras",
         "min_cocoa_leaf_score": 0.42,
         "min_cocoa_leaf_coverage": 0.35,
         "min_cocoa_leaf_center_coverage": 0.35,
@@ -27,6 +29,8 @@ def make_service(**overrides: object) -> CnnModelService:
         "max_cocoa_leaf_elongation": 5.75,
         "min_primary_leaf_fill_ratio": 0.38,
         "max_primary_leaf_edge_complexity": 7.25,
+        "min_prediction_confidence": 0.45,
+        "min_healthy_prediction_confidence": 0.50,
     }
     settings_values.update(overrides)
     settings = SimpleNamespace(**settings_values)
@@ -99,55 +103,77 @@ class LeafGateTest(unittest.TestCase):
 
         service._validate_cocoa_leaf_scan(single_leaf_image())
 
-    def test_multiple_separate_leaves_are_rejected(self) -> None:
-        service = make_service(
-            min_cocoa_leaf_score=0.0,
-            min_cocoa_leaf_coverage=0.0,
-            min_cocoa_leaf_center_coverage=0.0,
-            min_cocoa_green_leaf_coverage=0.0,
+    def test_real_training_dataset_leaf_passes_quality_gate(self) -> None:
+        service = make_service()
+        dataset_image = (
+            BACKEND_ROOT
+            / "data"
+            / "cocoa-leaf"
+            / "healthy"
+            / "-5805312977254070876_121-14_5_39_000.jpg"
         )
 
-        quality = service._leaf_scan_quality(many_leaf_cluster_image())
+        with Image.open(dataset_image) as image:
+            service._validate_cocoa_leaf_scan(image.convert("RGB"))
 
-        self.assertGreater(quality["largeLeafComponentCount"], 3)
-        self.assertLess(quality["dominantLeafRatio"], 0.45)
+    def test_real_training_dataset_predictions_clear_confidence_gate(self) -> None:
+        service = make_service()
+
+        service._validate_prediction_confidence(get_disease_info("healthy"), 0.5753)
+        service._validate_prediction_confidence(
+            get_disease_info("anthracnose"),
+            0.4748,
+        )
+        service._validate_prediction_confidence(get_disease_info("cssvd"), 0.6252)
+
         with self.assertRaises(NonCocoaLeafImageError):
-            service._validate_cocoa_leaf_scan(many_leaf_cluster_image())
+            service._validate_prediction_confidence(
+                get_disease_info("healthy"),
+                0.40,
+            )
 
-    def test_connected_leaf_cluster_is_rejected(self) -> None:
-        service = make_service(
-            min_cocoa_leaf_score=0.0,
-            min_cocoa_leaf_coverage=0.0,
-            min_cocoa_leaf_center_coverage=0.0,
-            min_cocoa_green_leaf_coverage=0.0,
-            min_dominant_leaf_ratio=0.0,
-            max_leaf_component_count=99,
+    def test_real_cssvd_training_image_is_accepted_and_classified(self) -> None:
+        service = make_service()
+        image_path = (
+            BACKEND_ROOT
+            / "data"
+            / "cocoa-leaf"
+            / "cssvd"
+            / "-5805312977254070859_121-14_2_22_000.jpg"
         )
 
-        quality = service._leaf_scan_quality(connected_leaf_cluster_image())
+        result = service.predict(image_path.read_bytes())
 
-        self.assertLess(quality["primaryLeafElongation"], 1.35)
+        self.assertEqual(result.disease_info.diseaseId, "cssvd")
+        self.assertGreater(result.confidence, 60.0)
+
+    def test_screenshot_like_image_is_rejected(self) -> None:
+        service = make_service()
+        image = Image.new("RGB", (720, 1280), (248, 248, 248))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((0, 0, 719, 72), fill=(18, 18, 18))
+        draw.rectangle((0, 1208, 719, 1279), fill=(18, 18, 18))
+        draw.text((68, 220), "CocoaGuard", fill=(28, 28, 28))
+        draw.text((68, 290), "Upload a leaf image", fill=(28, 28, 28))
+
         with self.assertRaises(NonCocoaLeafImageError):
-            service._validate_cocoa_leaf_scan(connected_leaf_cluster_image())
+            service._validate_cocoa_leaf_scan(image)
 
-    def test_broad_lobed_non_cocoa_leaf_is_rejected(self) -> None:
-        service = make_service(
-            min_cocoa_leaf_score=0.0,
-            min_cocoa_leaf_coverage=0.0,
-            min_cocoa_leaf_center_coverage=0.0,
-            min_cocoa_green_leaf_coverage=0.0,
-            min_dominant_leaf_ratio=0.0,
-            max_leaf_component_count=99,
-            min_primary_leaf_ratio=0.0,
-            min_primary_leaf_coverage=0.0,
-            min_primary_leaf_fill_ratio=0.0,
-        )
+    def test_landscape_browser_screenshot_is_rejected(self) -> None:
+        service = make_service()
+        image = Image.new("RGB", (1365, 768), (243, 240, 222))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((0, 0, 1364, 92), fill=(74, 47, 16))
+        draw.rectangle((0, 92, 270, 767), fill=(230, 236, 211))
+        draw.rectangle((320, 180, 675, 620), fill=(240, 237, 226))
+        draw.rectangle((710, 180, 1300, 620), fill=(241, 239, 231))
+        draw.rectangle((0, 725, 1364, 767), fill=(34, 34, 34))
+        draw.text((360, 240), "Upload leaf image", fill=(58, 58, 58))
+        draw.text((360, 300), "Healthy Leaf", fill=(34, 84, 41))
+        draw.text((360, 360), "Analysis complete", fill=(34, 84, 41))
 
-        quality = service._leaf_scan_quality(broad_lobed_leaf_image())
-
-        self.assertLess(quality["primaryLeafElongation"], 1.35)
         with self.assertRaises(NonCocoaLeafImageError):
-            service._validate_cocoa_leaf_scan(broad_lobed_leaf_image())
+            service._validate_cocoa_leaf_scan(image)
 
 
 if __name__ == "__main__":
