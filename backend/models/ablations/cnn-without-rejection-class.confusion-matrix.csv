@@ -1,0 +1,4 @@
+actual\predicted,cssvd,anthracnose,healthy
+cssvd,967,24,233
+anthracnose,85,587,44
+healthy,100,15,791

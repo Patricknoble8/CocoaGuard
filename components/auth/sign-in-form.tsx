@@ -59,7 +59,7 @@ export function SignInForm() {
       <CardHeader>
         <CardTitle>Sign in</CardTitle>
         <CardDescription>
-          Access your scans, history, and farm profile on CocoaGuard.
+          Access your scans, history, and farm profile.
         </CardDescription>
       </CardHeader>
       <form onSubmit={handleSubmit}>

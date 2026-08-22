@@ -1,0 +1,67 @@
+{
+  "classOrder": [
+    "cssvd",
+    "anthracnose",
+    "healthy",
+    "not_cocoa_leaf"
+  ],
+  "splitCounts": {
+    "train": {
+      "cssvd": 5710,
+      "anthracnose": 3341,
+      "healthy": 4230,
+      "not_cocoa_leaf": 10
+    },
+    "validation": {
+      "cssvd": 1224,
+      "anthracnose": 716,
+      "healthy": 906,
+      "not_cocoa_leaf": 2
+    },
+    "test": {
+      "cssvd": 1224,
+      "anthracnose": 716,
+      "healthy": 906,
+      "not_cocoa_leaf": 2
+    }
+  },
+  "weights": "imagenet",
+  "fineTuneLayers": 0,
+  "trainingMode": "feature-extraction",
+  "datasetWarnings": [
+    "not_cocoa_leaf has 14 images; collect at least 500 before treating the model as production-ready.",
+    "Dataset is heavily imbalanced (582.7:1 largest-to-smallest class). Use class weights and collect more minority-class images.",
+    "validation split has only 2 not_cocoa_leaf image(s); metrics for that class will be noisy.",
+    "test split has only 2 not_cocoa_leaf image(s); metrics for that class will be noisy."
+  ],
+  "results": [
+    {
+      "model": "MobileNetV2",
+      "accuracy": 0.884129,
+      "macroF1": 0.828386,
+      "auc": 0.980793,
+      "metricsPath": "models\\baselines\\mobilenetv2-cocoa-leaf-baseline.metrics.json"
+    },
+    {
+      "model": "ResNet50",
+      "accuracy": 0.933286,
+      "macroF1": 0.949673,
+      "auc": 0.992449,
+      "metricsPath": "models\\baselines\\resnet50-cocoa-leaf-baseline.metrics.json"
+    },
+    {
+      "model": "EfficientNetB0",
+      "accuracy": 0.913975,
+      "macroF1": 0.850828,
+      "auc": 0.988587,
+      "metricsPath": "models\\baselines\\efficientnetb0-cocoa-leaf-baseline.metrics.json"
+    },
+    {
+      "model": "Proposed CocoaGuard CNN",
+      "accuracy": 0.83111,
+      "macroF1": 0.793655,
+      "auc": 0.96361,
+      "metricsPath": "models\\cnn-cocoa-leaf-v1.metrics.json"
+    }
+  ]
+}

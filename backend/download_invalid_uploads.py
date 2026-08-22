@@ -21,6 +21,17 @@ USER_AGENT = "CocoaGuardAI/1.0 invalid-upload-dataset-builder"
 IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
 BLOCKED_LICENSE_TERMS = ("fair use", "non-free", "copyrighted free use")
 DEFAULT_QUERIES = (
+    ("cassava-leaves", "cassava leaf"),
+    ("cassava-leaves", "Manihot esculenta leaf"),
+    ("maize-leaves", "maize leaf"),
+    ("maize-leaves", "corn leaf"),
+    ("taro-leaves", "taro leaf"),
+    ("taro-leaves", "Colocasia esculenta leaf"),
+    ("grape-leaves", "grape leaf"),
+    ("hibiscus-leaves", "Hibiscus leaf"),
+    ("papaya-leaves", "papaya leaf"),
+    ("banana-leaves", "banana leaf"),
+    ("mango-leaves", "mango leaf"),
     ("cocoa-pods", "cocoa pod"),
     ("cocoa-pods", "cacao pod"),
     ("cocoa-pods", "Theobroma cacao fruit"),

@@ -48,10 +48,23 @@ cocoa pods, stems, branches, people, screenshots, other plants, blurry photos,
 and wide farm photos. Without this class, the classifier is forced to map bad
 uploads to one of the disease/healthy classes.
 
+Include a dedicated `cassava-leaves/` source in the rejection data. A model is
+not production-ready until it has at least 100 cassava examples, alongside a
+diverse set of other non-cocoa uploads. This prevents cassava from being mapped
+to CSSVD, anthracnose, or healthy cocoa simply because those are the only leaf
+classes the model has learned.
+
 Seed free-license public examples from Wikimedia Commons:
 
 ```powershell
 python download_invalid_uploads.py --output-dir data/invalid-uploads/public-commons --max-per-query 20
+```
+
+The default downloader includes cassava, maize, taro, grape, hibiscus, papaya,
+banana, and mango leaf searches. You can also collect a targeted batch:
+
+```powershell
+python download_invalid_uploads.py --output-dir data/invalid-uploads/cassava-commons --no-default-queries --query cassava-leaves="cassava leaf" --query cassava-leaves="Manihot esculenta leaf" --max-per-query 50
 ```
 
 For smaller targeted batches:
@@ -72,7 +85,15 @@ object-detection annotations into cropped CNN classification folders:
 pip install -r requirements-data.txt
 python download_karaagro.py --output-dir data/karaagro-raw
 python download_invalid_uploads.py --output-dir data/invalid-uploads/public-commons --max-per-query 20
+python download_plantvillage_negatives.py --output-dir data/invalid-uploads/plantvillage --max-per-class 90
 python prepare_karaagro.py --source-dir data/karaagro-raw --output-dir data/cocoa-leaf --invalid-source-dir data/invalid-uploads --clear
+```
+
+To add reviewed negatives to an existing prepared dataset without rebuilding
+the cocoa folders, run:
+
+```powershell
+python import_invalid_uploads.py --source-dir data/invalid-uploads/public-commons --source-dir data/invalid-uploads/plantvillage
 ```
 
 The converter maps:
@@ -90,7 +111,25 @@ Then run:
 
 ```powershell
 python train_cnn.py --data-dir data/cocoa-leaf --dry-run
-python train_cnn.py --data-dir data/cocoa-leaf --epochs 25
+python train_cnn.py --data-dir data/cocoa-leaf --backbone mobilenetv2 --epochs 12 --fine-tune-epochs 4
+```
+
+The default trainer now produces a four-class MobileNetV2 CNN candidate with
+`cssvd`, `anthracnose`, `healthy`, and `not_cocoa_leaf` outputs. Its rejection
+class is part of the CNN itself, so non-cocoa inputs are not forced into a
+disease label. Do not point `COCOA_MODEL_PATH` at a candidate until its held-out
+report has strong precision and recall for `not_cocoa_leaf` *and* acceptable
+disease accuracy. Keep the deployed cocoa-species gate enabled even after
+promotion: unknown plants should be rejected by both layers before disease
+inference.
+
+At runtime, CocoaGuard also loads a separate Cassava CropNet species gate from
+TensorFlow Hub. Confident cassava results are rejected before the cocoa CNN is
+called. Install backend dependencies before starting the API so this gate is
+available:
+
+```powershell
+pip install -r requirements.txt
 ```
 
 By default, the trainer stops if dataset readiness warnings are present. Use
@@ -179,12 +218,33 @@ COCOA_MIN_LEAF_ELONGATION=1.35
 COCOA_MAX_LEAF_ELONGATION=5.75
 COCOA_MIN_PRIMARY_LEAF_FILL_RATIO=0.38
 COCOA_MAX_PRIMARY_LEAF_EDGE_COMPLEXITY=7.25
+COCOA_MIN_PREDICTION_CONFIDENCE=0.60
+COCOA_MIN_HEALTHY_CONFIDENCE=0.70
+COCOA_SPECIES_GATE_ENABLED=true
+COCOA_SPECIES_GATE_MODEL_PATH=models/cocoa-species-gate-v4.keras
+COCOA_MIN_NOT_COCOA_SPECIES_CONFIDENCE=0.75
 ```
 
-This is a defensive safety layer, not a substitute for open-set training. A
-3-class model trained only on `cssvd`, `anthracnose`, and `healthy` is forced to
-map random leaves into one of those classes. For production, collect many
-`not_cocoa_leaf` examples and retrain/export a 4-class model.
+CSSVD and anthracnose predictions must reach 60% confidence, while healthy
+predictions must reach 70%. Lower-confidence results are rejected rather than
+shown as a cocoa diagnosis; raise either value further when the application
+needs a stricter acceptance policy.
+
+The leaf gate also rejects field-monocot clusters such as maize and stock-image
+watermarks before disease inference. The primary cocoa-species gate is a
+separate MobileNetV2 classifier trained to distinguish cocoa from non-cocoa
+uploads. Train it after reviewing the rejection data, then restart the API so
+it loads the generated local artifact:
+
+```powershell
+python train_species_model.py --data-dir data/cocoa-leaf --output models/cocoa-species-gate-v4.keras --not-cocoa-weight 2.0 --fine-tune-epochs 3
+```
+
+The old `train_species_gate.py` linear head is retained only as a fallback when
+the MobileNet artifact is unavailable. These gates are defensive layers, not a
+substitute for continual open-set training. Keep collecting reviewed
+`not_cocoa_leaf` examples, especially field photos of common local crops, and
+retrain the four-class disease model before promoting a new version.
 
 The local CORS defaults allow `localhost`, `127.0.0.1`, and local
 `192.168.x.x` Next.js dev origins on ports `3000` through `3009`. Override with

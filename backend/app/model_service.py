@@ -5,11 +5,13 @@ from dataclasses import dataclass
 from io import BytesIO
 import json
 from typing import Any
+from datetime import datetime
+import logging
 
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from app.config import Settings
+from app.config import Settings, BACKEND_ROOT
 from app.disease_catalog import (
     CLASS_ORDER,
     INVALID_UPLOAD_CLASS_ID,
@@ -18,6 +20,17 @@ from app.disease_catalog import (
     is_invalid_upload_class,
     is_supported_disease_class,
 )
+
+
+CASSAVA_GATE_CLASS_ORDER = (
+    "cbb",
+    "cbsd",
+    "cgm",
+    "cmd",
+    "healthy",
+    "unknown",
+)
+SPECIES_GATE_CLASS_ORDER = ("cocoa", "not_cocoa")
 
 
 class ModelLoadError(RuntimeError):
@@ -45,6 +58,13 @@ class CnnModelService:
         self._model: Any | None = None
         self._class_order: tuple[str, ...] | None = None
         self._lock = threading.Lock()
+        self._cassava_gate: Any | None = None
+        self._cassava_gate_lock = threading.Lock()
+        self._species_gate: Any | None = None
+        self._species_gate_head: tuple[np.ndarray, np.ndarray] | None = None
+        self._species_gate_lock = threading.Lock()
+        self._species_classifier: Any | None = None
+        self._species_classifier_lock = threading.Lock()
 
     @property
     def is_loaded(self) -> bool:
@@ -81,14 +101,16 @@ class CnnModelService:
         model = self.load_model()
         class_order = self._class_order or self._load_class_order()
         image = self._open_image(image_bytes)
-        self._validate_cocoa_leaf_scan(image)
+        quality = self._validate_cocoa_leaf_scan(image)
+        self._validate_cocoa_species(image, model)
+        self._validate_not_cassava(image)
         tensor = self._preprocess_image(image, self._model_image_size(model))
         raw_prediction = model.predict(tensor, verbose=0)
         probabilities = self._to_probabilities(raw_prediction, class_order)
         class_index = int(np.argmax(probabilities))
         top_probability = float(probabilities[class_index])
         class_id = class_order[class_index]
-
+        # Basic class sanity checks
         if is_invalid_upload_class(class_id):
             raise NonCocoaLeafImageError(
                 "This upload looks like a non-leaf image. Please upload a "
@@ -105,7 +127,36 @@ class CnnModelService:
             )
 
         disease_info = get_disease_info(class_id)
-        self._validate_prediction_confidence(disease_info, top_probability)
+
+        # Run visual evidence and confidence validators — if they reject the
+        # upload and verbose debugging is enabled, attach predicted class and
+        # probability vectors to the error to aid investigation.
+        try:
+            self._validate_class_specific_visual_evidence(disease_info, quality)
+            self._validate_prediction_confidence(disease_info, top_probability)
+        except NonCocoaLeafImageError as exc:
+            if getattr(self.settings, "debug_prediction_verbose", False):
+                probs_list = [float(p) for p in probabilities.tolist()]
+                debug_msg = (
+                    f"{str(exc)}\nDEBUG: predicted_class={class_id} "
+                    f"predicted_confidence={top_probability:.6f} probabilities={probs_list}"
+                )
+                # attempt to save the rejected upload + metadata for later curation
+                try:
+                    self._save_rejected_upload(
+                        image_bytes,
+                        {
+                            "predicted_class": class_id,
+                            "predicted_confidence": top_probability,
+                            "probabilities": probs_list,
+                            "reason": str(exc),
+                        },
+                    )
+                except Exception:
+                    logging.exception("Failed to save rejected upload for debugging")
+
+                raise NonCocoaLeafImageError(debug_msg) from exc
+            raise
         confidence = round(top_probability * 100, 2)
 
         return CnnPrediction(
@@ -113,6 +164,202 @@ class CnnModelService:
             confidence=confidence,
             probabilities=[round(float(value), 6) for value in probabilities],
         )
+
+    def _validate_cocoa_species(self, image: Image.Image, cocoa_model: Any) -> None:
+        if not getattr(self.settings, "species_gate_enabled", False):
+            return
+
+        tensor = self._preprocess_image(image, self._model_image_size(cocoa_model))
+        species_classifier = self._load_species_classifier()
+        if species_classifier is not None:
+            probabilities = self._to_probabilities(
+                species_classifier(tensor, training=False),
+                SPECIES_GATE_CLASS_ORDER,
+            )
+            self._reject_if_not_cocoa(float(probabilities[1]))
+            return
+
+        components = self._load_species_gate(cocoa_model)
+        if components is None:
+            return
+        feature_model, kernel, bias = components
+        features = np.asarray(feature_model(tensor), dtype=np.float32).reshape(1, -1)
+        if features.shape[1] != kernel.shape[0]:
+            raise ModelLoadError(
+                "Cocoa species gate feature size does not match its trained head."
+            )
+
+        logits = features @ kernel + bias
+        logits -= np.max(logits, axis=1, keepdims=True)
+        probabilities = np.exp(logits)
+        probabilities /= probabilities.sum(axis=1, keepdims=True)
+        self._reject_if_not_cocoa(float(probabilities[0, 1]))
+
+    def _reject_if_not_cocoa(self, not_cocoa_probability: float) -> None:
+        if not_cocoa_probability >= getattr(
+            self.settings,
+            "min_not_cocoa_species_confidence",
+            0.75,
+        ):
+            raise NonCocoaLeafImageError(
+                "This image does not appear to be a cocoa leaf. Only cocoa "
+                "healthy, anthracnose, and CSSVD leaf scans are analyzed or saved."
+            )
+
+    def _load_species_classifier(self) -> Any | None:
+        if self._species_classifier is not None:
+            return self._species_classifier
+        model_path = getattr(self.settings, "species_gate_model_path", None)
+        if model_path is None or not model_path.exists():
+            return None
+
+        with self._species_classifier_lock:
+            if self._species_classifier is not None:
+                return self._species_classifier
+            try:
+                import tensorflow as tf
+
+                self._species_classifier = tf.keras.models.load_model(
+                    model_path,
+                    compile=False,
+                )
+            except (ImportError, OSError, ValueError) as exc:
+                raise ModelLoadError(
+                    f"Could not load cocoa species gate model at {model_path}."
+                ) from exc
+            return self._species_classifier
+
+    def _load_species_gate(
+        self,
+        cocoa_model: Any,
+    ) -> tuple[Any, np.ndarray, np.ndarray] | None:
+        if self._species_gate is not None and self._species_gate_head is not None:
+            kernel, bias = self._species_gate_head
+            return self._species_gate, kernel, bias
+
+        head_path = getattr(self.settings, "species_gate_head_path", None)
+        if head_path is None or not head_path.exists():
+            return None
+
+        with self._species_gate_lock:
+            if self._species_gate is not None and self._species_gate_head is not None:
+                kernel, bias = self._species_gate_head
+                return self._species_gate, kernel, bias
+
+            try:
+                with np.load(head_path, allow_pickle=False) as payload:
+                    class_order = tuple(str(value) for value in payload["class_order"])
+                    kernel = np.asarray(payload["kernel"], dtype=np.float32)
+                    bias = np.asarray(payload["bias"], dtype=np.float32)
+                    feature_layer_name = str(payload["feature_layer"][0])
+            except (KeyError, OSError, ValueError, IndexError) as exc:
+                raise ModelLoadError(
+                    f"Could not read cocoa species gate head at {head_path}."
+                ) from exc
+
+            if class_order != SPECIES_GATE_CLASS_ORDER:
+                raise ModelLoadError(
+                    "Cocoa species gate class order must be cocoa, not_cocoa."
+                )
+            if kernel.ndim != 2 or kernel.shape[1] != len(SPECIES_GATE_CLASS_ORDER):
+                raise ModelLoadError("Cocoa species gate has an invalid weight matrix.")
+            if bias.shape != (len(SPECIES_GATE_CLASS_ORDER),):
+                raise ModelLoadError("Cocoa species gate has an invalid bias vector.")
+            if feature_layer_name != getattr(
+                self.settings,
+                "species_gate_feature_layer",
+                "",
+            ):
+                raise ModelLoadError(
+                    "Cocoa species gate was trained with a different feature layer."
+                )
+
+            try:
+                import tensorflow as tf
+                feature_layer = cocoa_model.get_layer(feature_layer_name)
+            except (ImportError, ValueError) as exc:
+                raise ModelLoadError(
+                    "Cocoa species gate feature layer is unavailable in the cocoa CNN."
+                ) from exc
+
+            self._species_gate = tf.keras.Model(cocoa_model.input, feature_layer.output)
+            self._species_gate_head = (kernel, bias)
+            return self._species_gate, kernel, bias
+
+    def _validate_not_cassava(self, image: Image.Image) -> None:
+        if not getattr(self.settings, "cassava_gate_enabled", False):
+            return
+
+        cassava_gate = self._load_cassava_gate()
+        tensor = self._preprocess_image(image, 224)
+        raw_probabilities = cassava_gate(tensor)
+        probabilities = self._to_probabilities(
+            raw_probabilities,
+            CASSAVA_GATE_CLASS_ORDER,
+        )
+        class_index = int(np.argmax(probabilities))
+        confidence = float(probabilities[class_index])
+        class_id = CASSAVA_GATE_CLASS_ORDER[class_index]
+
+        looks_like_cassava = (
+            class_id != "unknown"
+            and confidence >= self.settings.min_cassava_gate_confidence
+        )
+        if looks_like_cassava:
+            raise NonCocoaLeafImageError(
+                "This upload appears to be a cassava leaf, not a cocoa leaf. "
+                "Only cocoa healthy, anthracnose, and CSSVD leaf scans are "
+                "analyzed or saved."
+            )
+
+    def _load_cassava_gate(self) -> Any:
+        if self._cassava_gate is not None:
+            return self._cassava_gate
+
+        with self._cassava_gate_lock:
+            if self._cassava_gate is not None:
+                return self._cassava_gate
+
+            try:
+                import tensorflow_hub as hub
+            except ImportError as exc:
+                raise ModelLoadError(
+                    "The cassava species gate is not installed. Install "
+                    "tensorflow-hub from backend/requirements.txt."
+                ) from exc
+
+            try:
+                self._cassava_gate = hub.KerasLayer(
+                    self.settings.cassava_gate_model_url,
+                    trainable=False,
+                )
+            except (ValueError, OSError, RuntimeError) as exc:
+                # If the remote TF-Hub artifact is incompatible or can't be
+                # loaded, fall back to a safe no-op classifier rather than
+                # failing startup. This prevents the whole API from crashing
+                # in development when TF-Hub artifacts are unavailable or in
+                # an unexpected format on Windows (common with some hub URLs).
+                import logging
+
+                logging.warning(
+                    "Failed to load cassava gate from %s: %s. "
+                    "Falling back to a permissive no-op cassava classifier. "
+                    "Set COCOA_CASSAVA_GATE_ENABLED=false to disable the gate.",
+                    self.settings.cassava_gate_model_url,
+                    exc,
+                )
+
+                # Return a deterministic 'unknown' classifier so cassava
+                # rejection never triggers. Shape: (1, len(CASSAVA_GATE_CLASS_ORDER)).
+                def _noop_classifier(tensor: Any) -> Any:
+                    import numpy as _np
+
+                    batch = _np.zeros((1, len(CASSAVA_GATE_CLASS_ORDER)), dtype=_np.float32)
+                    batch[0, -1] = 1.0
+                    return batch
+
+                self._cassava_gate = _noop_classifier
+                return self._cassava_gate
 
     def _load_class_order(self) -> tuple[str, ...]:
         labels_path = self.settings.model_path.with_suffix(".labels.json")
@@ -172,15 +419,151 @@ class CnnModelService:
         array = np.asarray(image, dtype=np.float32) / 255.0
         return np.expand_dims(array, axis=0)
 
-    def _validate_cocoa_leaf_scan(self, image: Image.Image) -> None:
+    def _validate_cocoa_leaf_scan(self, image: Image.Image) -> dict[str, float]:
         quality = self._leaf_scan_quality(image)
-        if quality["screenshotScore"] >= 0.55:
+        if self._is_obvious_non_leaf_upload(quality):
             raise NonCocoaLeafImageError(
                 "This image does not look like a close-up cocoa leaf scan. "
                 "Please upload a clear photo of a cocoa leaf; portraits, "
                 "objects, screenshots, and non-leaf images are not analyzed or "
                 "saved."
             )
+        return quality
+
+    def _is_obvious_non_leaf_upload(self, quality: dict[str, float]) -> bool:
+        if self._looks_like_watermarked_stock_image(quality):
+            return True
+
+        if not self._has_minimum_leaf_signal(quality):
+            return True
+
+        if self._looks_like_cocoa_pod_or_object(quality):
+            return True
+
+        if self._looks_like_non_cocoa_leaf_shape(quality):
+            return True
+
+        if quality["screenshotScore"] < 0.55:
+            return False
+
+        return not self._has_strong_leaf_signal(quality)
+
+    def _looks_like_watermarked_stock_image(self, quality: dict[str, float]) -> bool:
+        """Reject stock-image strips/logos that are not valid field scans."""
+        return (
+            quality["watermarkWhiteRowCoverage"] >= 0.55
+            and quality["bottomDarkRatio"] >= 0.15
+        )
+
+    def _has_minimum_leaf_signal(self, quality: dict[str, float]) -> bool:
+        min_leaf_coverage = min(self.settings.min_cocoa_leaf_coverage, 0.04)
+        min_green_coverage = min(self.settings.min_cocoa_green_leaf_coverage, 0.02)
+        min_center_coverage = min(self.settings.min_cocoa_leaf_center_coverage, 0.015)
+        min_primary_coverage = min(self.settings.min_primary_leaf_coverage, 0.012)
+        min_leaf_score = min(self.settings.min_cocoa_leaf_score, 0.04)
+
+        has_leaf_color = (
+            quality["coverage"] >= min_leaf_coverage
+            and quality["greenCoverage"] >= min_green_coverage
+        )
+        has_leaf_position = (
+            quality["centerCoverage"] >= min_center_coverage
+            or quality["primaryLeafCoverage"] >= min_primary_coverage
+        )
+
+        return (
+            has_leaf_color
+            and has_leaf_position
+            and quality["score"] >= min_leaf_score
+        )
+
+    def _has_strong_leaf_signal(self, quality: dict[str, float]) -> bool:
+        min_leaf_coverage = min(self.settings.min_cocoa_leaf_coverage, 0.20)
+        min_green_coverage = min(self.settings.min_cocoa_green_leaf_coverage, 0.18)
+        min_center_coverage = min(self.settings.min_cocoa_leaf_center_coverage, 0.12)
+        min_primary_coverage = min(self.settings.min_primary_leaf_coverage, 0.18)
+        min_leaf_score = min(self.settings.min_cocoa_leaf_score, 0.30)
+        min_dominant_ratio = min(self.settings.min_dominant_leaf_ratio, 0.60)
+
+        has_leaf_color = (
+            quality["coverage"] >= min_leaf_coverage
+            and quality["greenCoverage"] >= min_green_coverage
+        )
+        has_leaf_position = (
+            quality["centerCoverage"] >= min_center_coverage
+            or quality["primaryLeafCoverage"] >= min_primary_coverage
+        )
+        has_leaf_structure = (
+            quality["score"] >= min_leaf_score
+            and quality["dominantLeafRatio"] >= min_dominant_ratio
+        )
+
+        return has_leaf_color and has_leaf_position and has_leaf_structure
+
+    def _looks_like_cocoa_pod_or_object(self, quality: dict[str, float]) -> bool:
+        prominent_warm_object = (
+            quality["warmObjectCenterCoverage"] >= 0.45
+            and quality["warmObjectLargestComponentCoverage"] >= 0.16
+        )
+        leafy_background = quality["greenCoverage"] >= 0.30
+        return prominent_warm_object and leafy_background
+
+    def _looks_like_non_cocoa_leaf_shape(self, quality: dict[str, float]) -> bool:
+        too_many_leaf_parts = (
+            quality["largeLeafComponentCount"]
+            > self.settings.max_leaf_component_count + 2
+            and quality["dominantLeafRatio"] < 0.80
+            and quality["primaryLeafCoverage"] < self.settings.min_primary_leaf_coverage
+            and quality["greenCoverage"] >= min(
+                self.settings.min_cocoa_green_leaf_coverage,
+                0.18,
+            )
+        )
+        if too_many_leaf_parts:
+            return True
+
+        long_narrow_blade = (
+            quality["primaryLeafCoverage"] >= 0.20
+            and quality["centerCoverage"] >= 0.30
+            and quality["greenCoverage"] >= 0.25
+            and quality["primaryLeafElongation"] >= 2.70
+            and quality["primaryLeafFillRatio"] >= 0.45
+        )
+        if long_narrow_blade:
+            return True
+
+        bright_monocot_blade = (
+            quality["brightBladeCoverage"] >= 0.20
+            and quality["brightBladeCenterCoverage"] >= 0.25
+            and quality["brightBladeElongation"] >= 2.40
+            and quality["brightBladeFillRatio"] >= 0.35
+        )
+        if bright_monocot_blade:
+            return True
+
+        field_monocot_cluster = (
+            quality["primaryLeafCoverage"] >= 0.85
+            and quality["greenCoverage"] >= 0.55
+            and 0.25 <= quality["brightBladeCoverage"] <= 0.78
+            and quality["brightBladeElongation"] >= 1.25
+            and quality["brightBladeFillRatio"] >= 0.45
+            and quality["primaryLeafEdgeComplexity"] >= 8.0
+        )
+        if field_monocot_cluster:
+            return True
+
+        wide_crop_field = (
+            quality["topSkyCoverage"] >= 0.65
+            and quality["greenCoverage"] >= 0.25
+            and 0.20 <= quality["primaryLeafCoverage"] <= 0.70
+            and quality["brightBladeCoverage"] >= 0.15
+            and quality["brightBladeCenterCoverage"] < 0.25
+            and quality["primaryLeafEdgeComplexity"] >= 8.0
+        )
+        if wide_crop_field:
+            return True
+
+        return False
 
     def _leaf_scan_quality(self, image: Image.Image) -> dict[str, float]:
         original_width, original_height = image.size
@@ -222,18 +605,40 @@ class CnnModelService:
             & (red >= blue * 1.12)
             & (green >= blue * 1.02)
         )
+        warm_object = (
+            (hue >= 12)
+            & (hue <= 48)
+            & (saturation >= 0.28)
+            & (red >= 0.22)
+            & (red >= green * 0.92)
+            & (red >= blue * 1.18)
+        )
 
         brown_leaf_near_green = yellow_or_brown_leaf & self._dilate_mask(
             green_leaf,
             iterations=3,
         )
         leaf_mask = green_leaf | brown_leaf_near_green
+        bright_blade_mask = green_leaf & (green >= 0.38) & (max_channel >= 0.42)
         coverage = float(np.mean(leaf_mask))
 
         height, width = leaf_mask.shape
         y0, y1 = int(height * 0.22), int(height * 0.78)
         x0, x1 = int(width * 0.22), int(width * 0.78)
         center_coverage = float(np.mean(leaf_mask[y0:y1, x0:x1]))
+        warm_object_center_coverage = float(np.mean(warm_object[y0:y1, x0:x1]))
+        warm_object_largest_component = self._largest_component_coverage(
+            warm_object,
+            dilate_iterations=1,
+        )
+        lesion_like_coverage = float(np.mean(brown_leaf_near_green))
+        lesion_like_center_coverage = float(
+            np.mean(brown_leaf_near_green[y0:y1, x0:x1]),
+        )
+        lesion_like_largest_component = self._largest_component_coverage(
+            brown_leaf_near_green,
+            dilate_iterations=1,
+        )
 
         column_coverage = float(np.mean(np.any(leaf_mask, axis=0)))
         row_coverage = float(np.mean(np.any(leaf_mask, axis=1)))
@@ -253,6 +658,19 @@ class CnnModelService:
             & (np.abs(green - blue) < 0.16)
         )
         lower_white_text_ratio = float(np.mean(white_text_like[56:, :]))
+        watermark_rows = white_text_like[int(height * 0.68) :, :]
+        watermark_white_row_coverage = float(
+            np.max(np.mean(watermark_rows, axis=1))
+            if watermark_rows.size
+            else 0.0
+        )
+        sky_like = (
+            (brightness >= 0.62)
+            & (saturation < 0.28)
+            & (blue >= red * 0.95)
+            & (blue >= green * 0.92)
+        )
+        top_sky_coverage = float(np.mean(sky_like[: int(height * 0.45), :]))
         left_dark_ratio = float(np.mean(brightness[:, :16] < 0.22))
         right_dark_ratio = float(np.mean(brightness[:, -16:] < 0.22))
         border_dark_ratio = (
@@ -275,12 +693,19 @@ class CnnModelService:
         )
         component_quality = self._leaf_component_quality(leaf_mask)
         shape_quality = self._cocoa_leaf_shape_quality(leaf_mask)
+        bright_blade_shape = self._cocoa_leaf_shape_quality(bright_blade_mask)
 
         return {
             "score": float(score),
             "coverage": coverage,
             "centerCoverage": center_coverage,
             "greenCoverage": float(np.mean(green_leaf)),
+            "warmObjectCoverage": float(np.mean(warm_object)),
+            "warmObjectCenterCoverage": warm_object_center_coverage,
+            "warmObjectLargestComponentCoverage": warm_object_largest_component,
+            "lesionLikeCoverage": lesion_like_coverage,
+            "lesionLikeCenterCoverage": lesion_like_center_coverage,
+            "lesionLikeLargestComponentCoverage": lesion_like_largest_component,
             "dominantLeafRatio": component_quality["dominantLeafRatio"],
             "largeLeafComponentCount": component_quality["largeLeafComponentCount"],
             "primaryLeafRatio": shape_quality["primaryLeafRatio"],
@@ -290,8 +715,37 @@ class CnnModelService:
             "primaryLeafEdgeComplexity": shape_quality[
                 "primaryLeafEdgeComplexity"
             ],
+            "brightBladeCoverage": bright_blade_shape["primaryLeafCoverage"],
+            "brightBladeCenterCoverage": float(
+                np.mean(bright_blade_mask[y0:y1, x0:x1]),
+            ),
+            "brightBladeElongation": bright_blade_shape[
+                "primaryLeafElongation"
+            ],
+            "brightBladeFillRatio": bright_blade_shape["primaryLeafFillRatio"],
+            "bottomDarkRatio": bottom_dark_ratio,
+            "watermarkWhiteRowCoverage": watermark_white_row_coverage,
+            "topSkyCoverage": top_sky_coverage,
             "screenshotScore": float(screenshot_score),
         }
+
+    def _largest_component_coverage(
+        self,
+        mask: np.ndarray,
+        *,
+        dilate_iterations: int,
+    ) -> float:
+        component_mask = self._dilate_mask(mask, iterations=dilate_iterations)
+        min_component_pixels = max(20, int(component_mask.size * 0.01))
+        components = self._connected_components(
+            component_mask,
+            min_component_pixels,
+        )
+        largest_component = max(
+            (int(component["size"]) for component in components),
+            default=0,
+        )
+        return float(largest_component / component_mask.size)
 
     def _leaf_component_quality(self, leaf_mask: np.ndarray) -> dict[str, float]:
         connected_mask = self._dilate_mask(leaf_mask, iterations=2)
@@ -451,10 +905,33 @@ class CnnModelService:
             return
 
         raise NonCocoaLeafImageError(
-            "The CNN could not confidently match this upload to a supported "
+            "Could not confidently match this upload to a supported "
             "cocoa leaf class. Please upload a close-up photo of a single cocoa "
             "leaf; cocoa pods, stems, wide canopy photos, and other objects are "
             "not analyzed or saved."
+        )
+
+    def _validate_class_specific_visual_evidence(
+        self,
+        disease_info: DiseaseInfo,
+        quality: dict[str, float],
+    ) -> None:
+        if disease_info.diseaseId != "anthracnose":
+            return
+
+        has_lesion_like_color = (
+            quality["lesionLikeCoverage"] >= 0.006
+            or quality["lesionLikeCenterCoverage"] >= 0.006
+            or quality["lesionLikeLargestComponentCoverage"] >= 0.006
+        )
+        if has_lesion_like_color:
+            return
+
+        raise NonCocoaLeafImageError(
+            "The CNN predicted anthracnose, but this upload does not show "
+            "enough visible cocoa-leaf disease evidence. Please upload a "
+            "close-up photo of a single cocoa leaf; common compound leaves, "
+            "cocoa pods, stems, and other plants are not analyzed or saved."
         )
 
     def _to_probabilities(
@@ -485,3 +962,30 @@ class CnnModelService:
         shifted = values - np.max(values)
         exp_values = np.exp(shifted)
         return exp_values / np.sum(exp_values)
+
+    def _save_rejected_upload(self, image_bytes: bytes, metadata: dict) -> None:
+        """Save the uploaded image and a JSON sidecar with metadata for later curation."""
+        try:
+            uploads_dir = BACKEND_ROOT / "rejected_uploads"
+            uploads_dir.mkdir(parents=True, exist_ok=True)
+            ts = datetime.utcnow().strftime("%Y%m%dT%H%M%S%f")
+            predicted = metadata.get("predicted_class", "unknown")
+            img_name = f"rejected_{ts}_{predicted}.jpg"
+            json_name = f"rejected_{ts}_{predicted}.json"
+            img_path = uploads_dir / img_name
+            json_path = uploads_dir / json_name
+            # write image
+            with open(img_path, "wb") as fh:
+                fh.write(image_bytes)
+            # write metadata
+            with open(json_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "timestamp": ts,
+                        **metadata,
+                    },
+                    fh,
+                    indent=2,
+                )
+        except Exception:
+            logging.exception("Failed saving rejected upload")

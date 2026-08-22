@@ -7,7 +7,7 @@ export default function UploadPage() {
     <>
       <PageHeader
         title="Upload cocoa leaf"
-        description={`Capture or upload a farmer's cocoa leaf photo for CNN analysis trained from the ${MODEL_TRAINING_DATASET}.`}
+        
       />
       <UploadAnalyzer />
     </>

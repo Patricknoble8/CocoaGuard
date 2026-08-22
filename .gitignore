@@ -51,4 +51,12 @@ __pycache__/
 /backend/models/*.keras
 /backend/models/*.h5
 /backend/models/*.labels.json
+/backend/models/*.npz
+/backend/models/cocoa-species-gate*.metrics.json
+/backend/models/baselines/*.keras
+/backend/models/baselines/*.h5
+/backend/models/baselines/*.log
+/backend/models/ablations/*.keras
+/backend/models/ablations/*.h5
+/backend/models/ablations/*.log
 !/backend/models/.gitkeep

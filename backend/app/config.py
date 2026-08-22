@@ -119,11 +119,38 @@ class Settings:
     )
     min_prediction_confidence: float = _env_float(
         "COCOA_MIN_PREDICTION_CONFIDENCE",
-        0.45,
+        0.60,
     )
     min_healthy_prediction_confidence: float = _env_float(
         "COCOA_MIN_HEALTHY_CONFIDENCE",
-        0.50,
+        0.70,
+    )
+    debug_prediction_verbose: bool = _env_bool("COCOA_DEBUG_PREDICTION_VERBOSE", False)
+    species_gate_enabled: bool = _env_bool("COCOA_SPECIES_GATE_ENABLED", True)
+    species_gate_model_path: Path = _env_path(
+        "COCOA_SPECIES_GATE_MODEL_PATH",
+        "models/cocoa-species-gate-v4.keras",
+    )
+    species_gate_head_path: Path = _env_path(
+        "COCOA_SPECIES_GATE_HEAD_PATH",
+        "models/cocoa-species-gate.npz",
+    )
+    species_gate_feature_layer: str = os.environ.get(
+        "COCOA_SPECIES_GATE_FEATURE_LAYER",
+        "dense",
+    )
+    min_not_cocoa_species_confidence: float = _env_float(
+        "COCOA_MIN_NOT_COCOA_SPECIES_CONFIDENCE",
+        0.75,
+    )
+    cassava_gate_enabled: bool = _env_bool("COCOA_CASSAVA_GATE_ENABLED", True)
+    cassava_gate_model_url: str = os.environ.get(
+        "COCOA_CASSAVA_GATE_MODEL_URL",
+        "https://tfhub.dev/google/cropnet/classifier/cassava_disease_V1/2",
+    )
+    min_cassava_gate_confidence: float = _env_float(
+        "COCOA_MIN_CASSAVA_GATE_CONFIDENCE",
+        0.70,
     )
     cors_origins: list[str] = None  # type: ignore[assignment]
     cors_origin_regex: str | None = os.environ.get(

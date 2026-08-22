@@ -9,7 +9,11 @@ from pathlib import Path
 
 import numpy as np
 
-from app.disease_catalog import INVALID_UPLOAD_CLASS_ID, TRAINING_CLASS_ORDER
+from app.disease_catalog import (
+    DISEASE_CLASS_ORDER,
+    INVALID_UPLOAD_CLASS_ID,
+    TRAINING_CLASS_ORDER,
+)
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
@@ -32,7 +36,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("models/cnn-cocoa-leaf-v1.keras"),
+        default=Path("models/cnn-cocoa-leaf-v2.keras"),
         help="Output path for the trained Keras model.",
     )
     parser.add_argument(
@@ -51,6 +55,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--epochs", type=int, default=25)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
+    parser.add_argument(
+        "--backbone",
+        choices=("mobilenetv2", "custom"),
+        default="mobilenetv2",
+        help=(
+            "CNN feature extractor. MobileNetV2 is the production default; "
+            "custom retains the original scratch CNN for experiments."
+        ),
+    )
+    parser.add_argument(
+        "--fine-tune-epochs",
+        type=int,
+        default=0,
+        help=(
+            "Additional low-learning-rate epochs after unfreezing the last "
+            "MobileNetV2 layers. Use only with --backbone mobilenetv2."
+        ),
+    )
+    parser.add_argument(
+        "--fine-tune-layers",
+        type=int,
+        default=40,
+        help="Number of MobileNetV2 layers to unfreeze during fine-tuning.",
+    )
     parser.add_argument("--validation-split", type=float, default=0.15)
     parser.add_argument("--test-split", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=1337)
@@ -67,6 +95,19 @@ def parse_args() -> argparse.Namespace:
         "--disable-class-weights",
         action="store_true",
         help="Train without class weights. Not recommended for imbalanced data.",
+    )
+    parser.add_argument(
+        "--disable-image-augmentation",
+        action="store_true",
+        help="Train without random flip/rotation/zoom/contrast layers.",
+    )
+    parser.add_argument(
+        "--exclude-rejection-class",
+        action="store_true",
+        help=(
+            f"Train a closed-set model without the {INVALID_UPLOAD_CLASS_ID} "
+            "class. This is for ablation only."
+        ),
     )
     parser.add_argument(
         "--max-class-weight",
@@ -87,6 +128,15 @@ def parse_args() -> argparse.Namespace:
         help=f"Readiness warning threshold for {INVALID_UPLOAD_CLASS_ID}.",
     )
     parser.add_argument(
+        "--min-cassava-rejection-images",
+        type=int,
+        default=100,
+        help=(
+            "Minimum cassava images required in the rejection class before "
+            "treating the model as production-ready."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print split counts, class weights, and readiness warnings without training.",
@@ -98,6 +148,11 @@ def parse_args() -> argparse.Namespace:
             "Allow training to continue even when dataset readiness warnings are "
             "present. Useful for experiments only."
         ),
+    )
+    parser.add_argument(
+        "--show-model-summary",
+        action="store_true",
+        help="Print the full Keras model summary before training.",
     )
     return parser.parse_args()
 
@@ -332,32 +387,61 @@ def make_dataset(
     ).prefetch(autotune)
 
 
-def build_model(image_size: int, class_count: int, *, learning_rate: float):
+def build_model(
+    image_size: int,
+    class_count: int,
+    *,
+    learning_rate: float,
+    use_augmentation: bool = True,
+    backbone: str = "mobilenetv2",
+):
     import tensorflow as tf
     from tensorflow.keras import layers
 
     inputs = tf.keras.Input(shape=(image_size, image_size, 3))
-    x = layers.RandomFlip("horizontal")(inputs)
-    x = layers.RandomRotation(0.05)(x)
-    x = layers.RandomZoom(0.1)(x)
-    x = layers.RandomContrast(0.15)(x)
+    if use_augmentation:
+        x = layers.RandomFlip("horizontal")(inputs)
+        x = layers.RandomRotation(0.05)(x)
+        x = layers.RandomZoom(0.1)(x)
+        x = layers.RandomContrast(0.15)(x)
+    else:
+        x = inputs
 
-    for filters in (32, 64, 128, 192):
-        x = layers.Conv2D(filters, 3, padding="same", use_bias=False)(x)
-        x = layers.BatchNormalization()(x)
-        x = layers.Activation("relu")(x)
-        x = layers.Conv2D(filters, 3, padding="same", use_bias=False)(x)
-        x = layers.BatchNormalization()(x)
-        x = layers.Activation("relu")(x)
-        x = layers.MaxPooling2D()(x)
-        x = layers.Dropout(0.15)(x)
+    if backbone == "mobilenetv2":
+        x = layers.Rescaling(scale=2.0, offset=-1.0, name="mobilenet_input")(x)
+        feature_extractor = tf.keras.applications.MobileNetV2(
+            include_top=False,
+            weights="imagenet",
+            input_shape=(image_size, image_size, 3),
+        )
+        feature_extractor.trainable = False
+        x = feature_extractor(x, training=False)
+        x = layers.GlobalAveragePooling2D(name="global_average_pooling")(x)
+        x = layers.Dropout(0.25)(x)
+        x = layers.Dense(256, activation="relu", name="dense")(x)
+        x = layers.Dropout(0.35)(x)
+        outputs = layers.Dense(class_count, activation="softmax", name="classify")(x)
+        model_name = "cocoa_leaf_cnn_mobilenetv2"
+    elif backbone == "custom":
+        for filters in (32, 64, 128, 192):
+            x = layers.Conv2D(filters, 3, padding="same", use_bias=False)(x)
+            x = layers.BatchNormalization()(x)
+            x = layers.Activation("relu")(x)
+            x = layers.Conv2D(filters, 3, padding="same", use_bias=False)(x)
+            x = layers.BatchNormalization()(x)
+            x = layers.Activation("relu")(x)
+            x = layers.MaxPooling2D()(x)
+            x = layers.Dropout(0.15)(x)
 
-    x = layers.GlobalAveragePooling2D()(x)
-    x = layers.Dense(256, activation="relu")(x)
-    x = layers.Dropout(0.35)(x)
-    outputs = layers.Dense(class_count, activation="softmax")(x)
+        x = layers.GlobalAveragePooling2D()(x)
+        x = layers.Dense(256, activation="relu", name="dense")(x)
+        x = layers.Dropout(0.35)(x)
+        outputs = layers.Dense(class_count, activation="softmax", name="classify")(x)
+        model_name = "cocoa_leaf_cnn_custom"
+    else:
+        raise ValueError(f"Unsupported CNN backbone: {backbone}")
 
-    model = tf.keras.Model(inputs, outputs, name="cocoa_leaf_cnn")
+    model = tf.keras.Model(inputs, outputs, name=model_name)
     model.compile(
         optimizer=tf.keras.optimizers.Adam(learning_rate=learning_rate),
         loss="sparse_categorical_crossentropy",
@@ -420,6 +504,34 @@ def class_weight_summary(
     }
 
 
+def cassava_rejection_paths(records: list[ImageRecord]) -> set[Path]:
+    """Find cassava negatives using both the legacy filename and importer metadata."""
+    cassava_paths = {path for path, _ in records if "cassava" in str(path).lower()}
+    provenance_cache: dict[Path, dict] = {}
+
+    for path, _ in records:
+        rejection_root = next(
+            (parent for parent in path.parents if parent.name == INVALID_UPLOAD_CLASS_ID),
+            None,
+        )
+        if rejection_root is None:
+            continue
+        if rejection_root not in provenance_cache:
+            provenance_file = rejection_root / "provenance.json"
+            try:
+                payload = json.loads(provenance_file.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError):
+                payload = {}
+            images = payload.get("images") if isinstance(payload, dict) else {}
+            provenance_cache[rejection_root] = images if isinstance(images, dict) else {}
+
+        metadata = provenance_cache[rejection_root].get(path.name, {})
+        if "cassava" in metadata.get("tags", []):
+            cassava_paths.add(path)
+
+    return cassava_paths
+
+
 def dataset_readiness_warnings(
     *,
     train_records: list[ImageRecord],
@@ -428,6 +540,7 @@ def dataset_readiness_warnings(
     class_order: tuple[str, ...],
     min_class_images: int,
     min_rejection_images: int,
+    min_cassava_rejection_images: int = 100,
 ) -> list[str]:
     all_records = combined_records(train_records, validation_records, test_records)
     total_counts = records_summary(all_records, class_order)
@@ -446,6 +559,22 @@ def dataset_readiness_warnings(
             warnings.append(
                 f"{class_id} has {total_count} images; collect at least "
                 f"{minimum} before treating the model as production-ready."
+            )
+
+    if INVALID_UPLOAD_CLASS_ID in class_order:
+        rejection_records = [
+            (path, label)
+            for path, label in all_records
+            if class_order[label] == INVALID_UPLOAD_CLASS_ID
+        ]
+        cassava_records = cassava_rejection_paths(rejection_records)
+        cassava_count = len(cassava_records)
+        if cassava_count < min_cassava_rejection_images:
+            warnings.append(
+                "not_cocoa_leaf has "
+                f"{cassava_count} cassava image(s); collect at least "
+                f"{min_cassava_rejection_images} before treating the model "
+                "as production-ready."
             )
 
     non_zero_counts = [count for count in total_counts.values() if count > 0]
@@ -688,6 +817,7 @@ def evaluate_and_write_reports(
     class_order: tuple[str, ...],
     class_weights: dict[int, float],
     dataset_warnings: list[str],
+    rejection_class: str | None,
     metrics_output: Path,
     confusion_matrix_output: Path,
 ) -> None:
@@ -716,7 +846,7 @@ def evaluate_and_write_reports(
 
     report = {
         "classOrder": list(class_order),
-        "rejectionClass": INVALID_UPLOAD_CLASS_ID,
+        "rejectionClass": rejection_class,
         "classWeights": class_weight_summary(class_weights, class_order),
         "datasetWarnings": dataset_warnings,
         "splitCounts": {
@@ -743,9 +873,25 @@ def evaluate_and_write_reports(
     write_confusion_matrix_csv(confusion_matrix_output, matrix, class_order)
 
 
+def append_history(primary_history, additional_history) -> None:
+    for name, values in additional_history.history.items():
+        primary_history.history.setdefault(name, []).extend(values)
+
+
 def main() -> None:
     args = parse_args()
-    class_order = tuple(TRAINING_CLASS_ORDER)
+    if args.fine_tune_epochs < 0:
+        raise SystemExit("--fine-tune-epochs cannot be negative.")
+    if args.fine_tune_layers < 1:
+        raise SystemExit("--fine-tune-layers must be at least 1.")
+    if args.fine_tune_epochs and args.backbone != "mobilenetv2":
+        raise SystemExit(
+            "--fine-tune-epochs requires --backbone mobilenetv2.",
+        )
+    class_order = tuple(
+        DISEASE_CLASS_ORDER if args.exclude_rejection_class else TRAINING_CLASS_ORDER
+    )
+    rejection_class = None if args.exclude_rejection_class else INVALID_UPLOAD_CLASS_ID
     train_records, validation_records, test_records = load_dataset_records(
         args.data_dir,
         class_order,
@@ -767,6 +913,7 @@ def main() -> None:
         class_order=class_order,
         min_class_images=args.min_class_images,
         min_rejection_images=args.min_rejection_images,
+        min_cassava_rejection_images=args.min_cassava_rejection_images,
     )
     if args.dry_run:
         print_dry_run_report(
@@ -817,8 +964,11 @@ def main() -> None:
         args.image_size,
         len(class_order),
         learning_rate=args.learning_rate,
+        use_augmentation=not args.disable_image_augmentation,
+        backbone=args.backbone,
     )
-    model.summary()
+    if args.show_model_summary:
+        model.summary()
 
     callbacks = [
         tf.keras.callbacks.EarlyStopping(
@@ -842,6 +992,35 @@ def main() -> None:
         class_weight=class_weights or None,
     )
 
+    if args.fine_tune_epochs:
+        try:
+            feature_extractor = model.get_layer("mobilenetv2_1.00_224")
+        except ValueError as exc:
+            raise RuntimeError("MobileNetV2 feature extractor is unavailable.") from exc
+        feature_extractor.trainable = True
+        for layer in feature_extractor.layers[:-args.fine_tune_layers]:
+            layer.trainable = False
+
+        model.compile(
+            optimizer=tf.keras.optimizers.Adam(learning_rate=args.learning_rate * 0.1),
+            loss="sparse_categorical_crossentropy",
+            metrics=[
+                tf.keras.metrics.SparseCategoricalAccuracy(name="accuracy"),
+                tf.keras.metrics.SparseTopKCategoricalAccuracy(
+                    k=min(2, len(class_order)),
+                    name="top2_accuracy",
+                ),
+            ],
+        )
+        fine_tune_history = model.fit(
+            train_ds,
+            validation_data=val_ds,
+            epochs=args.fine_tune_epochs,
+            callbacks=callbacks,
+            class_weight=class_weights or None,
+        )
+        append_history(history, fine_tune_history)
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
     model.save(args.output)
 
@@ -850,10 +1029,15 @@ def main() -> None:
         json.dumps(
             {
                 "class_order": list(class_order),
-                "rejection_class": INVALID_UPLOAD_CLASS_ID,
+                "rejection_class": rejection_class,
                 "image_size": args.image_size,
                 "class_weights": class_weight_summary(class_weights, class_order),
                 "dataset_warnings": dataset_warnings,
+                "use_image_augmentation": not args.disable_image_augmentation,
+                "backbone": args.backbone,
+                "fine_tune_epochs": args.fine_tune_epochs,
+                "fine_tune_layers": args.fine_tune_layers,
+                "exclude_rejection_class": args.exclude_rejection_class,
             },
             indent=2,
         ),
@@ -875,6 +1059,7 @@ def main() -> None:
         class_order=class_order,
         class_weights=class_weights,
         dataset_warnings=dataset_warnings,
+        rejection_class=rejection_class,
         metrics_output=metrics_output,
         confusion_matrix_output=confusion_matrix_output,
     )
