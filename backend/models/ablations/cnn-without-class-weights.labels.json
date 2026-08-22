@@ -1,0 +1,19 @@
+{
+  "class_order": [
+    "cssvd",
+    "anthracnose",
+    "healthy",
+    "not_cocoa_leaf"
+  ],
+  "rejection_class": "not_cocoa_leaf",
+  "image_size": 224,
+  "class_weights": {},
+  "dataset_warnings": [
+    "not_cocoa_leaf has 14 images; collect at least 500 before treating the model as production-ready.",
+    "Dataset is heavily imbalanced (582.7:1 largest-to-smallest class). Use class weights and collect more minority-class images.",
+    "validation split has only 2 not_cocoa_leaf image(s); metrics for that class will be noisy.",
+    "test split has only 2 not_cocoa_leaf image(s); metrics for that class will be noisy."
+  ],
+  "use_image_augmentation": true,
+  "exclude_rejection_class": false
+}

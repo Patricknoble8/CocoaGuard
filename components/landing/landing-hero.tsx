@@ -27,8 +27,8 @@ export function LandingHero() {
       <div className="mx-auto max-w-7xl px-4 py-20 sm:px-6 sm:py-24 lg:px-8 lg:py-28">
         <div className="max-w-2xl">
           <div className="inline-flex items-center gap-2 rounded-full border border-white/20 bg-white/10 px-3.5 py-1.5 text-sm font-medium text-white/90 backdrop-blur-sm">
-            <ShieldCheck className="size-4 text-emerald-300" aria-hidden />
-            Cocoa leaf health assessment
+           
+         
           </div>
 
           <h1 className="mt-6 max-w-xl text-balance text-4xl font-semibold leading-[1.08] text-white sm:text-5xl lg:text-6xl">

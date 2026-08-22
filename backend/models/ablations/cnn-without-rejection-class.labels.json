@@ -1,0 +1,17 @@
+{
+  "class_order": [
+    "cssvd",
+    "anthracnose",
+    "healthy"
+  ],
+  "rejection_class": null,
+  "image_size": 224,
+  "class_weights": {
+    "cssvd": 0.775306,
+    "anthracnose": 1.325052,
+    "healthy": 1.046572
+  },
+  "dataset_warnings": [],
+  "use_image_augmentation": true,
+  "exclude_rejection_class": true
+}

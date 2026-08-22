@@ -6,7 +6,7 @@ export default function HistoryPage() {
     <>
       <PageHeader
         title="Farmer History"
-        description="Review saved cocoa leaf results, detected diseases, CNN confidence scores, and treatment recommendations."
+        
       />
       <PredictionHistoryTable />
     </>

@@ -1,0 +1,5 @@
+actual\predicted,cssvd,anthracnose,healthy,not_cocoa_leaf
+cssvd,1065,98,61,0
+anthracnose,53,636,27,0
+healthy,57,33,816,0
+not_cocoa_leaf,1,0,0,1

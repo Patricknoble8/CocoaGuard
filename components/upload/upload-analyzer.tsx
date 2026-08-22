@@ -115,8 +115,7 @@ export function UploadAnalyzer() {
         <CardHeader>
           <CardTitle>Upload leaf image</CardTitle>
           <CardDescription>
-            Add a close-up cocoa leaf photo for CNN analysis trained from the{" "}
-            {MODEL_TRAINING_DATASET}.
+           
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -183,7 +182,7 @@ export function UploadAnalyzer() {
               />
               <div>
                 <p className="font-medium text-foreground">
-                  Running CNN analysis...
+                  Running analysis...
                 </p>
                 <p className="mt-1 text-sm text-muted-foreground">
                   Checking disease patterns and preparing confidence plus
@@ -205,7 +204,7 @@ export function UploadAnalyzer() {
               <p className="max-w-xs text-sm">
                 Upload a leaf image and tap{" "}
                 <span className="font-medium text-foreground">
-                  Analyze with CNN
+                  Analyze 
                 </span>{" "}
                 to see the prediction here.
               </p>

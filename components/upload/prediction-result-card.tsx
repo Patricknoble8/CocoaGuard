@@ -79,7 +79,7 @@ export function PredictionResultCard({
         <div className="space-y-3">
           <Progress value={result.confidence} className="flex-col gap-2">
             <div className="flex w-full items-center justify-between gap-2">
-              <ProgressLabel>CNN model confidence</ProgressLabel>
+              <ProgressLabel>CONFIDENCE</ProgressLabel>
               <ProgressValue>
                 {(value) =>
                   typeof value === "number"
@@ -94,46 +94,10 @@ export function PredictionResultCard({
               />
             </ProgressTrack>
           </Progress>
-          <p className="text-xs text-muted-foreground">
-            Confidence reflects how strongly the CNN matched visual disease
-            patterns for this class.
-          </p>
+          
         </div>
 
-        <dl className="grid gap-3 border-t border-border/60 pt-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
-          <div>
-            <dt className="text-xs font-medium uppercase text-muted-foreground">
-              Architecture
-            </dt>
-            <dd className="mt-1 font-medium text-foreground">
-              {result.model.architectureName}
-            </dd>
-          </div>
-          <div>
-            <dt className="text-xs font-medium uppercase text-muted-foreground">
-              Model
-            </dt>
-            <dd className="mt-1 font-medium text-foreground">
-              {result.model.label}
-            </dd>
-          </div>
-          <div>
-            <dt className="text-xs font-medium uppercase text-muted-foreground">
-              Version
-            </dt>
-            <dd className="mt-1 font-medium text-foreground">
-              {result.model.version ?? "Current"}
-            </dd>
-          </div>
-          <div>
-            <dt className="text-xs font-medium uppercase text-muted-foreground">
-              Dataset
-            </dt>
-            <dd className="mt-1 font-medium text-foreground">
-              {MODEL_TRAINING_DATASET}
-            </dd>
-          </div>
-        </dl>
+        
 
         <div className="rounded-xl border border-primary/20 bg-primary/5 p-4 sm:p-5">
           <div className="flex gap-3">

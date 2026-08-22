@@ -1,0 +1,41 @@
+{
+  "results": [
+    {
+      "configuration": "Full Model",
+      "accuracy": 0.83111,
+      "macroF1": 0.793655,
+      "notCocoaLeafRecall": 0.5,
+      "observation": "Best performance",
+      "metricsPath": "models\\cnn-cocoa-leaf-v1.metrics.json",
+      "testTotal": 2848
+    },
+    {
+      "configuration": "Without Class Weights",
+      "accuracy": 0.786868,
+      "macroF1": 0.593976,
+      "notCocoaLeafRecall": 0.0,
+      "observation": "Reduced minority class performance",
+      "metricsPath": "models\\ablations\\cnn-without-class-weights.metrics.json",
+      "testTotal": 2848
+    },
+    {
+      "configuration": "Without Image Augmentation",
+      "accuracy": 0.800562,
+      "macroF1": 0.856001,
+      "notCocoaLeafRecall": 1.0,
+      "observation": "Increased overfitting",
+      "metricsPath": "models\\ablations\\cnn-without-image-augmentation.metrics.json",
+      "testTotal": 2848
+    },
+    {
+      "configuration": "Without Rejection Class",
+      "accuracy": 0.823963,
+      "macroF1": 0.830068,
+      "notCocoaLeafRecall": null,
+      "observation": "Higher closed-set accuracy but unsafe deployment",
+      "metricsPath": "models\\ablations\\cnn-without-rejection-class.metrics.json",
+      "testTotal": 2846
+    }
+  ],
+  "missing": []
+}
